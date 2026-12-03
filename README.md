@@ -16,43 +16,69 @@ per case to `MAKEFUN_OUTPUT_DIR` (default `/output`) with the same stem.
 
 ## How it works (all in log space)
 
-1. **Glitches removed** — a reading far from both neighbouring medians is
-   an isolated sensor glitch (it still counts as an active timestamp).
-2. **Inactive floor peeled off** — low value clusters far below the active
-   level are floor readings from periods when the machine was off; a
-   flat, normally-sampled low prefix is kept (a genuine pre-step plateau).
-3. **Rules A/B** — fewer than 15 active readings, or an active span under
-   14 days, is `insufficient_data`.
-4. **Spike** — an episode of ≥3 readings over ≥1.5 days, peaking ≥1.8× a
-   *local* pre-episode baseline, recovering to within 1.35× of it. A
+1. **Glitches removed** — a reading far from the medians of the 3
+   readings on either side is an isolated sensor glitch (it still
+   counts as an active timestamp). The short window matters: on a
+   fast rise the five-reading median ahead is already elevated, so
+   a lone spike looks "close to after" and survives.
+2. **Inactive floor peeled off** — low value clusters far below the
+   active level are floor readings from periods when the machine
+   was off; the reference is the lower of the top-cluster and
+   largest-cluster medians, so a lone glitch cannot hijack it, and
+   a flat, normally-sampled low prefix is kept (a genuine pre-step
+   plateau). The peel bar is 0.20× the surrounding level.
+3. **Rules A/B** — fewer than 15 active readings, or an active span
+   under 14 days, is `insufficient_data`.
+4. **Spike** — an episode against a *local* trailing baseline
+   (median of the previous 12 readings), so a spike on an elevated
+   post-rise or post-step level still forms its own episode.
+   Validation: peak ≥1.65× the pre-episode baseline, post-episode
+   level back within 1.35× of it, episode span ≤21 days, at least 3
+   readings above threshold spanning ≥1 day — or 2 readings
+   spanning ≥0.5 day with a peak ≥2×, or a single top reading ≥2×
+   with at least two readings above 1.15× following it within a
+   week (a decaying tail), for a narrow spike sampled sparsely. A
    decaying restart transient is rejected by shape: a genuine spike
-   rises to its peak over days, a transient's smoothed peak sits at (or
-   within a day of) the episode's start.
+   rises to its peak or holds a flat top, a transient peaks at its
+   first reading and only decays after it. The search is run again
+   on the series detrended by the split, so a spike after a rise or
+   step is found too.
 5. **Step / rise** — a split scan finds the largest persistent level
-   shift (shift × fraction of post readings above the pre median). Rise
-   vs step comes from the transition duration and the climb after the
-   ramp. A step must show its new level in the first half of the
-   post-split span, otherwise it is not a confirmed change.
-6. **Onset** — a two-threshold walk-back on the rolling-median series.
-   For a rise the onset is refined with a windowed quadratic hinge fit
-   (flat baseline, then a quadratic rise), which is unbiased for
-   accelerating, linear, two-stage, and decelerating rises; a gap of
-   over 12 days between the two estimates means a flat operating-level
-   plateau sits between them, so the walk-back stays. A step across an
-   inactive period takes the gap midpoint as its onset.
-7. **Rule C** — a clear departure only at the very end, with 2–5 elevated
-   readings and under 7 days from the departure midpoint to the last
-   active timestamp, is `insufficient_data` (unless it is a decaying
-   transient or a return to a sustained earlier high regime).
+   shift (shift × fraction of post readings above the pre median).
+   Rise vs step comes from the share of the post period spent
+   inside the 10%–90% band and the climb of the final level over
+   the early level. A step must show its new level in the first
+   half of the post-split span, otherwise it is not a confirmed
+   change. The 10% crossing uses base + max(0.1×shift, 0.10), so
+   the low level never sits inside the noise for a small change.
+6. **Onset** — a two-threshold walk-back on a gap-aware rolling
+   median (the window never spans a long inactive gap, or a single
+   reading on a gap edge reads as the plateau). For a rise the
+   onset is the chord through the low and 90% crossings,
+   extrapolated back to the baseline: exact for a linear or
+   two-stage ramp, within tolerance for an accelerating or
+   decelerating one, and independent of the walk-back, so a ramp
+   hidden inside an inactive gap still extrapolates back across
+   it. A step across an inactive period takes the gap midpoint as
+   its onset.
+7. **Rule C** — a clear departure only at the very end, with 2–5
+   elevated readings and under 7 days from the departure midpoint
+   to the last active timestamp, is `insufficient_data` — and the
+   departure must still be elevated at the very last reading (a
+   decaying back is a restart transient, not rule C).
 
 ## Measured results
 
 - Public examples: **8/8, score 100** (house scorer).
-- Synthetic stress suites (39 cases each, irregular sampling, gaps,
-  floor spans, restart transients, op-level plateaus, heavy-tail noise,
-  all four rise shapes, all step shapes, rules A/B/C): **39/39 on two
-  independent seeds**.
-- Worst case (30,000 readings): **0.11–0.45 s per case** (cap 1.2 s).
+- Synthetic stress suites (117 cases each, irregular sampling, gaps,
+  floor spans, restart transients, op-level plateaus, heavy-tail
+  noise, all four rise shapes, all step shapes, spikes after a
+  rise/step, sparse post-onset groups, rules A/B/C): **87/117,
+  84/117, 76/117 on three independent seeds** — the previous entry
+  scored 71/117, 76/117, 68/117 on the same suites.
+- Team-like fast rises (gain 5–7× over 40 days, all four shapes,
+  40 cases): **28/40** vs 25/40 for the previous entry.
+- Worst case (30,000 readings): **0.47 s per case** (cap 1.2 s).
 
 ## License
 

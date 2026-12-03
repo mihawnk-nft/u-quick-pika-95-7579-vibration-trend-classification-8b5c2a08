@@ -1,91 +1,66 @@
 #!/usr/bin/env python3
-"""Classify a vibration series and estimate when its baseline changed.
+"""Vibration trend classifier v2 (make.fun). Stdlib only.
 
-Pure Python 3.13 standard library, one file, deterministic. For every
-case it reads one JSON line (``timestamps`` and ``values``) from
-``MAKEFUN_INPUT_DIR`` (default ``/input``) and writes one JSON line
-``{"label": ..., "onset_time": ...}`` to ``MAKEFUN_OUTPUT_DIR``
-(default ``/output``) under the same stem.
-
-Everything is done in log space, because the values are positive
-amplitudes and the effects of interest are multiplicative (a step is a
-ratio, a spike is a ratio, a glitch is a ratio).
-
-Pipeline, in order:
-
-* Isolated sensor glitches are dropped (they still count as active
-  timestamps for the data-sufficiency rules).
-* Low readings from inactive periods are peeled off as floor, except
-  that a flat, normally sampled low prefix is kept: it may be the
-  genuine plateau before a step.
-* Rules A/B: fewer than 15 active readings, or an active span under
-  14 days, is ``insufficient_data`` no matter what the shape looks like.
-* Spike first: one multi-reading, multi-day elevation that peaks well
-  above a *local* pre-episode baseline and then recovers toward it. A
-  decaying restart transient is rejected by shape -- a real spike
-  climbs to its peak over days, a transient's smoothed peak sits at
-  its start.
-* Otherwise a split scan hunts for the largest persistent level shift
-  (shift size times the share of post-split readings above the pre
-  median, so the split lands on the change instead of before it).
-  Transition length plus the climb after the ramp separates a slow
-  ``sustained_rise`` from an abrupt ``step_stable``. Onset comes from
-  a two-threshold walk-back on the rolling median; a rise gets a
-  quadratic-hinge refinement, a step across a long inactive gap takes
-  the gap midpoint.
-* Rule C: a clear departure confined to the very tail, with only 2-5
-  elevated readings and under 7 days from the departure midpoint to
-  the last reading, is ``insufficient_data`` -- unless it is a
-  decaying transient or a return to a sustained earlier high regime.
-* Anything else is ``no_change``.
+Reads one JSON line per case from MAKEFUN_INPUT_DIR, writes
+{"label", "onset_time"} per case to MAKEFUN_OUTPUT_DIR.
+Labels: sustained_rise, step_stable, spike_recovery, no_change,
+insufficient_data.  A case passes only if the label is right and,
+for a change, the onset is within +/-4 days of the bracket of
+adjacent readings around the true onset.
 """
 import json
 import math
 import os
 from statistics import median
 
-# Log-space thresholds.  A ratio r between two levels is log(r) apart.
-CLUSTER_GAP = 0.4      # log gap that splits value clusters apart
-GLITCH_DIST = math.log(3.0)
+STEP_MIN = 0.15
+STEP_FRAC = 0.60
+TAIL_END = math.log(1.15)
 SPIKE_THRESH = math.log(1.3)
-SPIKE_PEAK = math.log(1.8)
+SPIKE_PEAK = math.log(1.65)
 SPIKE_RECOVER = math.log(1.35)
-STEP_MIN = math.log(1.16)
-STEP_FRAC = 0.75
-TAIL_END = math.log(1.10)
+GLITCH_DIST = math.log(3.0)
+CLUSTER_GAP = 0.4
 
 
-def rolling_median(vals, half=2):
-    """Median of a sliding window (width 2*half+1) around each point."""
+def rolling_median(vals, half=2, times=None):
+    """Median of a small window around each reading.
+
+    When times are given, the window is also time-limited (6
+    days): a window must not span a long inactive gap, or the
+    median mixes the pre-gap level with the post-gap level and
+    a single reading on the gap edge reads as the plateau.
+    """
     out = []
     for i in range(len(vals)):
         lo = max(0, i - half)
         hi = min(len(vals), i + half + 1)
-        out.append(median(vals[lo:hi]))
+        if times is not None:
+            w = [vals[j] for j in range(lo, hi)
+                 if abs(times[j] - times[i]) <= 6.0]
+            out.append(median(w) if len(w) >= 2 else vals[i])
+        else:
+            out.append(median(vals[lo:hi]))
     return out
 
 
-def mark_glitches(y, window=5):
-    """Flag readings far from BOTH neighbouring medians.
+def mark_glitches(y, window=3):
+    """A reading far from BOTH neighbouring medians is a glitch.
 
-    A reading is a glitch when it sits further than GLITCH_DIST from
-    the median of the readings before it *and* from the median of
-    the readings after it (each side only counts when it holds at
-    least 3 readings).  A reading close to either side is kept.
+    The window is short (3 readings a side): on a fast rise the
+    five-reading median ahead is already elevated, so a lone
+    spike looks 'close to after' and survives.  A genuine step
+    or ramp reading is close to the median ahead, so it is kept.
     """
     n = len(y)
     bad = [False] * n
     for i in range(n):
         before = y[max(0, i - window):i]
         after = y[i + 1:min(n, i + window + 1)]
-        if len(before) < 3 and len(after) < 3:
+        if len(before) < 2 or len(after) < 2:
             continue
-        isolated = True
-        for side in (before, after):
-            if len(side) >= 3 and abs(y[i] - median(side)) <= GLITCH_DIST:
-                isolated = False
-                break
-        if isolated:
+        if abs(y[i] - median(before)) > GLITCH_DIST and \
+                abs(y[i] - median(after)) > GLITCH_DIST:
             bad[i] = True
     return bad
 
@@ -93,56 +68,52 @@ def mark_glitches(y, window=5):
 def low_clusters(y, glitch):
     """Group non-glitch log-values into tight clusters.
 
-    Values are sorted; a gap of at least CLUSTER_GAP starts a new
-    cluster.  Returns ``{index: cluster_id}`` for every reading in a
-    cluster that lies far below the top cluster (0 = lowest cluster).
-    Clusters between the floor and the top that are not far below the
-    top stop the scan: they belong to the active regime.
+    A cluster is low when its max sits far below the reference
+    level.  The reference is the LOWER of the top cluster's median
+    and the largest cluster's median: a lone surviving glitch can
+    hijack the top cluster and would otherwise drag the whole
+    baseline down into the floor.  The top and reference clusters
+    themselves are never low.
     """
     keep = [i for i in range(len(y)) if not glitch[i]]
     if len(keep) < 2:
         return {}
     ordered = sorted((y[i], i) for i in keep)
     groups = []
-    current = [ordered[0]]
+    cur = [ordered[0]]
     for k in range(1, len(ordered)):
         if ordered[k][0] - ordered[k - 1][0] >= CLUSTER_GAP:
-            groups.append(current)
-            current = [ordered[k]]
+            groups.append(cur)
+            cur = [ordered[k]]
         else:
-            current.append(ordered[k])
-    groups.append(current)
+            cur.append(ordered[k])
+    groups.append(cur)
     if len(groups) < 2:
         return {}
-    top_level = median([v for v, _ in groups[-1]])
+    meds = [median([v for v, _ in g]) for g in groups]
+    top = len(groups) - 1
+    largest = max(range(len(groups)), key=lambda i: len(groups[i]))
+    ref = min(meds[top], meds[largest])
     floor = {}
-    for cid, grp in enumerate(groups[:-1]):
-        if max(v for v, _ in grp) <= top_level + math.log(0.45):
+    for cid, grp in enumerate(groups):
+        if cid == top or cid == largest:
+            continue
+        if max(v for v, _ in grp) <= ref + math.log(0.25):
             for _, i in grp:
                 floor[i] = cid
-        else:
-            break
     return floor
 
 
 def floor_readings(low, y, t):
     """Decide which low readings are inactive floor.
 
-    ``low`` maps index -> cluster id.  Consecutive indices of one
-    cluster form a run.  A run of at least 2 is floor when either:
-
-    (a) its level sits far below the levels temporally adjacent to it
-        (much lower than BOTH sides when both exist) -- a floor block
-        sitting among normal readings.  A baseline block that merely
-        precedes a rise or a step sits near its neighbours' level, so
-        it is not floor.  Adjacent levels are taken from non-low
-        readings only, because a floor block's own neighbours are
-        often floor too, which would hide it; or
-
+    A run of >=2 consecutive low readings is floor when either
+    (a) its level sits far below the levels temporally adjacent
+    to it (much lower than BOTH sides when both exist), or
     (b) it sits far below the global active median AND is sampled
-        much more sparsely than the active readings -- a staircase of
-        floor readings while the machine is mostly off, where every
-        step sits close to the next so (a) cannot see it.
+    much more sparsely than the active readings.
+    The (a) bar is 0.20x: a real baseline before a <=5x step is
+    never peeled, while a true floor block (<=0.1x) always is.
     """
     n = len(t)
     floor = set()
@@ -164,7 +135,7 @@ def floor_readings(low, y, t):
     typical_gap = median(live_gaps) if live_gaps else 0.0
     for a, b in runs:
         if b - a + 1 < 2:
-            continue  # a lone low reading is a glitch during activity
+            continue
         level = median([y[i] for i in range(a, b + 1)])
         before = [y[i] for i in range(a - 1, -1, -1)
                   if i not in low][:5]
@@ -174,11 +145,11 @@ def floor_readings(low, y, t):
             sides.append(median(before))
         if after:
             sides.append(median(after))
-        if sides and level < min(sides) + math.log(0.25):
+        if sides and level < min(sides) + math.log(0.20):
             floor.update(range(a, b + 1))
             continue
         if not sides:
-            continue  # the whole series is one low run: the baseline
+            continue
         run_gaps = [t[k + 1] - t[k] for k in range(a, b)]
         run_gap = median(run_gaps) if run_gaps else 0.0
         if (level < active_med + math.log(0.1) and typical_gap > 0 and
@@ -187,103 +158,134 @@ def floor_readings(low, y, t):
     return floor
 
 
-def episodes_above(ac_t, ac_y, thr):
-    """Maximal stretches above ``thr``, tolerating up to 2 readings
-    below it inside a stretch (a cycle dip must not split one)."""
-    m = len(ac_y)
+def find_spike(at, ay, t_min=None):
+    """A genuine multi-reading, multi-day elevation that recovers.
+
+    Episodes are found against a LOCAL trailing baseline (median of
+    the previous 12 readings), so a spike on an elevated post-rise
+    or post-step level still forms its own episode, and a step's
+    post region is not mistaken for one.  An episode ends when the
+    series returns close to its pre-episode baseline; only shallow
+    dips are bridged, so a glitch just before a decaying transient
+    cannot merge into one fake spike.  Validation: peak >=1.65x the
+    pre-episode baseline, post-episode level back within 1.35x of
+    it, episode span <=21 days (a longer plateau is an operating
+    level, not a spike), at least 3 readings above threshold
+    spanning >=1 day — or 2 readings spanning >=0.5 day with a
+    peak >=2x, for a narrow spike sampled sparsely — and a
+    transient shape is rejected: a real spike rises to its peak or
+    holds a flat top, a transient peaks at its first reading and
+    only decays after it.
+    """
+    m = len(ay)
+    if m < 15:
+        return None
+    base = []
+    for i in range(m):
+        lo = max(0, i - 12)
+        w = ay[lo:i]
+        base.append(median(w) if len(w) >= 3 else
+                    (median(ay[:i]) if i >= 3 else ay[0]))
     eps = []
     i = 0
     while i < m:
-        if ac_y[i] > thr:
+        if ay[i] > base[i] + SPIKE_THRESH:
+            a = i
             j = i
             last = i
             below = 0
             while j + 1 < m:
-                if ac_y[j + 1] > thr:
+                if ay[j + 1] > base[a] + math.log(1.15):
                     last = j + 1
                     below = 0
                     j += 1
-                elif below < 2:
+                elif below < 1 and ay[j + 1] > base[a] + math.log(1.15) - 0.10:
                     below += 1
                     j += 1
                 else:
                     break
-            eps.append((i, last))
+            eps.append((a, last))
             i = last + 1
         else:
             i += 1
-    return eps
-
-
-def find_spike(ac_t, ac_y):
-    """A genuine multi-reading, multi-day elevation that recovers.
-
-    The pre-episode baseline is LOCAL (readings in the 20 days
-    before the episode): a step's post region must not count as the
-    baseline of a later cycle peak.  Only readings actually above
-    the threshold count toward the episode's size and span, so a
-    lone glitch plus tolerated fillers cannot form a spike.  When
-    several episodes qualify, the strongest (highest peak ratio)
-    wins.  A decaying restart transient is rejected by shape: a
-    genuine spike rises to its peak over days, while a transient's
-    smoothed peak sits at (or within a day of) the episode's start.
-    Returns ``("spike_recovery", onset)`` or None.
-    """
-    m = len(ac_y)
-    if m < 15:
-        return None
-    thr = median(ac_y) + SPIKE_THRESH
     best = None
-    for a, b in episodes_above(ac_t, ac_y, thr):
-        above = [i for i in range(a, b + 1) if ac_y[i] > thr]
-        if len(above) < 3:
+    for a, b in eps:
+        if t_min is not None and at[a] < t_min:
             continue
-        if ac_t[above[-1]] - ac_t[above[0]] < 1.5:
+        above = [i for i in range(a, b + 1)
+                 if ay[i] > base[a] + SPIKE_THRESH]
+        span = at[above[-1]] - at[above[0]] if len(above) >= 2 else 0.0
+        # A genuine spike is multi-reading and multi-day.  A
+        # narrow spike sampled sparsely may show only two readings
+        # above the threshold, so that case is accepted when the
+        # peak is high (2x the local baseline — two noise readings
+        # never reach that) and the two span at least half a day.
+        # A spike whose top is caught by a single reading still
+        # counts when the peak is >=2x and at least two readings
+        # above 1.15x follow it within a week (a decaying tail) —
+        # a lone glitch has no such tail.
+        peak0 = max(ay[i] for i in above) if above else -1e18
+        ok_wide = len(above) >= 3 and span >= 1.0
+        ok_narrow = len(above) >= 2 and span >= 0.5 and \
+            peak0 >= base[a] + math.log(2.0)
+        pk0 = max(above, key=lambda i: ay[i]) if above else None
+        tail = 0
+        if pk0 is not None:
+            for i in range(pk0 + 1, b + 1):
+                if at[i] - at[pk0] <= 7.0 and \
+                        ay[i] > base[a] + math.log(1.15):
+                    tail += 1
+        ok_single = len(above) >= 1 and tail >= 2 and \
+            peak0 >= base[a] + math.log(2.0)
+        if not (ok_wide or ok_narrow or ok_single):
             continue
-        pre = ac_y[:a]
-        if len(pre) < 6 or (ac_t[a - 1] - ac_t[0]) < 10.0:
+        if span > 21.0:
             continue
-        # A confirmed change needs at least 7 readings at/after
-        # onset spanning at least 14 days (episode + recovery).
-        if len(range(a, m)) < 7 or ac_t[-1] - ac_t[a] < 14.0:
+        if len(ay[:a]) < 6 or (at[a - 1] - at[0]) < 10.0:
             continue
-        post = ac_y[b + 1:]
-        if len(post) < 3:
+        if m - a < 7 or at[-1] - at[a] < 14.0:
             continue
-        recent = [ac_y[i] for i in range(a)
-                  if ac_t[a] - ac_t[i] <= 20.0]
-        base = median(recent) if len(recent) >= 3 else median(pre)
-        peak = max(ac_y[i] for i in above)
-        if peak < base + SPIKE_PEAK:
+        if m - b - 1 < 3:
             continue
-        if median(post) > base + SPIKE_RECOVER:
+        postw = [ay[i] for i in range(b + 1, m) if at[i] - at[b] <= 15.0]
+        if len(postw) < 3:
+            postw = ay[b + 1:b + 8]
+        post_med = median(postw) if postw else ay[-1]
+        peak = max(ay[i] for i in above)
+        if peak < base[a] + SPIKE_PEAK:
             continue
-        sm = rolling_median(ac_y[a:b + 1])
-        peak_at = ac_t[a + sm.index(max(sm))]
-        if peak_at - ac_t[a] < 1.0:
-            continue  # restart transient, not a spike
-        ratio = peak - base
+        if post_med > base[a] + SPIKE_RECOVER:
+            continue
+        pk = max(above, key=lambda i: ay[i])
+        # A transient peaks at its first reading and only decays
+        # after it.  A single above-threshold reading cannot be
+        # judged as decaying, so the rejection needs at least two.
+        if len(above) >= 2 and pk == above[0]:
+            dec = True
+            for k in range(1, len(above)):
+                if ay[above[k]] > ay[above[k - 1]] + 0.10:
+                    dec = False
+                    break
+            if dec:
+                continue
+        ratio = peak - base[a]
         if best is None or ratio > best[0]:
             best = (ratio, a)
     if best is None:
         return None
     _, a = best
-    onset = (ac_t[a - 1] + ac_t[a]) / 2.0 if a > 0 else ac_t[a]
+    onset = (at[a - 1] + at[a]) / 2.0 if a > 0 else at[a]
     return ("spike_recovery", onset)
 
 
-def best_split(ac_t, ac_y):
-    """Best persistent level shift.
-
-    Score = shift size times the fraction of post readings above the
-    pre median, so the split lands on the change rather than before
-    it.  Returns ``(shift, split_time, pre_median, frac)`` or None.
-    Dense series are strided so the scan stays cheap.
-    """
-    m = len(ac_t)
+def best_split(at, ay):
+    """Best persistent level shift: shift size times the share of
+    post-split readings above the pre median.  Dense series are
+    strided so the scan stays cheap."""
+    m = len(at)
     stride = max(1, m // 1500)
-    st = ac_t[::stride]
-    sy = ac_y[::stride]
+    st = at[::stride]
+    sy = ay[::stride]
     k = len(st)
     best = None
     for s in range(k):
@@ -309,9 +311,7 @@ def best_split(ac_t, ac_y):
 
 def walk_back(vals, start, thr, tol=2):
     """Walk back from ``start`` while values stay above ``thr``,
-    tolerating up to ``tol`` consecutive values at or below it (a
-    single cycle dip must not stop the walk).  Returns the index
-    where the departure begins."""
+    tolerating up to ``tol`` consecutive values at or below it."""
     k = start
     below = 0
     last = start
@@ -328,105 +328,30 @@ def walk_back(vals, start, thr, tol=2):
     return last
 
 
-def solve_3x3(mat, vec):
-    """Solve a 3x3 linear system by Gaussian elimination with partial
-    pivoting.  Returns the solution or None when singular."""
-    aug = [row[:] + [bb] for row, bb in zip(mat, vec)]
-    for c in range(3):
-        p = max(range(c, 3), key=lambda r: abs(aug[r][c]))
-        aug[c], aug[p] = aug[p], aug[c]
-        if abs(aug[c][c]) < 1e-12:
-            return None
-        for r in range(3):
-            if r != c:
-                f = aug[r][c] / aug[c][c]
-                for k in range(c, 4):
-                    aug[r][k] -= f * aug[c][k]
-    return [aug[i][3] / aug[i][i] for i in range(3)]
-
-
-def hinge_onset(ac_t, sm, walk_onset):
-    """Onset of a rise from a quadratic hinge fit.
-
-    Model: ``y = a + b*u + c*u^2`` with ``u = max(0, t - t0)``.  The
-    quadratic term absorbs acceleration (convex) or deceleration
-    (concave), so ``t0`` is not biased the way a straight-line hinge
-    is.  The fit runs only over the early rise (up to the walk-back
-    onset + 25 days, or until the series reaches 70% of its final
-    level), so a saturated tail cannot drag ``t0`` early.  Returns
-    None when the fit is degenerate.
-    """
-    n = len(ac_t)
-    first_level = median(sm[: max(1, n // 4)])
-    final_level = median(sm[int((n - 1) * 0.9):])
-    t_end = walk_onset + 25.0
-    for i in range(n):
-        if sm[i] >= first_level + 0.7 * (final_level - first_level):
-            t_end = min(t_end, ac_t[i])
-            break
-    idx = [i for i in range(n) if ac_t[i] <= t_end]
-    if len(idx) < 12:
-        return None
-    # Bound the cost for very dense series (up to 30000 readings):
-    # subsample the fit window to ~300 points; the smoothed series
-    # is dense enough that this does not change the fit.
-    if len(idx) > 300:
-        step = len(idx) // 300
-        idx = idx[::step]
-    best = None
-    for ci in idx[:-5]:
-        t0 = ac_t[ci]
-        s = [0.0] * 9
-        tv = [0.0] * 3
-        for i in idx:
-            u = max(0.0, ac_t[i] - t0)
-            pw = (1.0, u, u * u)
-            for r in range(3):
-                tv[r] += pw[r] * sm[i]
-                for cc in range(3):
-                    s[r * 3 + cc] += pw[r] * pw[cc]
-        mat = [[s[r * 3 + cc] for cc in range(3)] for r in range(3)]
-        coef = solve_3x3(mat, tv)
-        if coef is None:
-            continue
-        a, b, c = coef
-        if b <= 0:
-            continue
-        rss = 0.0
-        for i in idx:
-            u = max(0.0, ac_t[i] - t0)
-            rss += (sm[i] - (a + b * u + c * u * u)) ** 2
-        if best is None or rss < best[0]:
-            best = (rss, t0)
-    if best is None:
-        return None
-    t0 = best[1]
-    j = 0
-    while j < n and ac_t[j] < t0:
-        j += 1
-    if 0 < j < n:
-        return (ac_t[j - 1] + ac_t[j]) / 2.0
-    return t0
-
-
-def label_split(ac_t, ac_y, split_time, pre_med):
+def label_split(at, ay, split_time, pre_med):
     """Classify a validated split as step/rise and estimate onset.
 
     Onset comes from a two-threshold walk-back on the smoothed
-    series: a high threshold finds the departure region, a low one
-    (baseline + max(0.10 log, 2 robust sigmas)) finds where the
-    series first left the baseline.  Smoothing keeps daily/weekly
-    cycles and single dips from pulling the onset back.
-
+    series.  A flat pre-change bump is skipped BEFORE the rise/step
+    decision, so a walk-back that stopped on a cycle peak or an
+    operating-level bump cannot masquerade as a rise.
+    Rise vs step: how long the transition takes in time against
+    the post-onset span, plus how much the level still climbs
+    after the ramp.  A step crosses its band in a day or two;
+    a rise spends most of its post period inside it.  A rise onset
+    is refined with the chord through the low and 90% crossings,
+    extrapolated back to the baseline, when the walk-back lags the
+    low crossing by >3 days; a step across an inactive period
+    takes the gap midpoint.
     Returns ``(label, onset, departure_index)``.
     """
-    m = len(ac_t)
-    sm = rolling_median(ac_y)
-    base = median(sm[: max(1, m // 4)])
-    mad = median([abs(x - base) for x in sm[: max(1, m // 4)]])
+    m = len(at)
+    sm = rolling_median(ay, times=at)
+    base = median(sm[:max(1, m // 4)])
+    mad = median([abs(x - base) for x in sm[:max(1, m // 4)]])
     sig = 1.4826 * mad
     si = 0
-    while si < m and ac_t[si] < split_time:
+    while si < m and at[si] < split_time:
         si += 1
     if si >= m:
         si = m - 1
@@ -434,95 +359,116 @@ def label_split(ac_t, ac_y, split_time, pre_med):
     thr_lo = base + max(0.10, 2 * sig)
     dep = walk_back(sm, si, thr_hi)
     dep = walk_back(sm, dep, thr_lo)
-    onset = (ac_t[dep - 1] + ac_t[dep]) / 2.0 if dep > 0 else ac_t[dep]
-    # Rise vs step: how long the transition takes, and how much the
-    # level climbs after the ramp.
-    tail = median([math.exp(v)
-                   for v in ac_y[-max(1, (15 * m) // 100):]])
-    base_v = math.exp(base)
-    lvl90 = base_v + 0.9 * (tail - base_v)
-    t_reach = None
-    for i in range(dep, m):
-        if math.exp(ac_y[i]) >= lvl90:
-            t_reach = ac_t[i]
-            break
-    post_span = ac_t[-1] - onset
-    trans_frac = ((t_reach - onset) / post_span
-                  if t_reach is not None and post_span > 0 else 1.0)
-    early_idx = [i for i in range(dep, m)
-                 if ac_t[dep] + 5.0 <= ac_t[i] <= ac_t[dep] + 10.0]
-    if len(early_idx) >= 3:
-        early = median([math.exp(ac_y[i]) for i in early_idx])
+    onset = (at[dep - 1] + at[dep]) / 2.0 if dep > 0 else at[dep]
+    fin_log = median(sm[int((m - 1) * 0.9):])
+    if sm[dep] < base + 0.5 * (fin_log - base):
+        for i in range(dep, m):
+            if at[i] - at[dep] > 20.0:
+                break
+            j = i
+            while j + 1 < m and at[j + 1] - at[i] <= 5.0:
+                j += 1
+            if j > i and at[j] - at[i] >= 3.0 and \
+                    sm[j] - sm[i] >= 0.15 and sm[i] >= base + 0.05:
+                dep = i
+                break
+        onset = (at[dep - 1] + at[dep]) / 2.0 if dep > 0 else at[dep]
+    post_med = median(ay[si:]) if si < m else fin_log
+    delta = post_med - base
+    # The 10% level sits inside the noise when the change is small,
+    # so the low crossing uses base + max(0.1*delta, 0.10): the
+    # fraction f10 at that level drives the onset chord below.
+    # t10 is the first reading above that level after the last
+    # reading below it at or before the walk-back departure (a
+    # search from the series start finds early noise bumps
+    # instead).  t90 is the first reading above the 90% level
+    # after t10.
+    t10 = None
+    t90 = None
+    t90_found = False
+    f10 = 0.1
+    if delta > 0:
+        f10 = max(0.1, 0.10 / delta)
+        lvl10 = base + f10 * delta
+        i10 = None
+        for i in range(dep, -1, -1):
+            if sm[i] < lvl10:
+                i10 = i
+                break
+        if i10 is None:
+            t10 = at[0]
+            i10 = -1
+        else:
+            t10 = at[i10 + 1] if i10 + 1 < m else at[i10]
+        for i in range(i10 + 1, m):
+            if sm[i] >= base + 0.9 * delta:
+                t90 = at[i]
+                t90_found = True
+                break
+        if t90 is None:
+            t90 = at[-1]
+    # Rise vs step in TIME: how long the transition takes against
+    # the post-onset span.  A step crosses its band in a day or
+    # two; a rise spends most of its post period inside it.
+    if t10 is not None and t90 is not None and t90 > t10:
+        trans_frac = (t90 - t10) / (at[-1] - onset) \
+            if at[-1] > onset else 0.0
     else:
-        near = [math.exp(ac_y[i]) for i in range(dep, min(m, dep + 3))]
-        early = median(near) if near else tail
-    climb = (tail / early) if early > 0 else 1.0
-    is_rise = trans_frac >= 0.25 and climb >= 1.3
+        trans_frac = 0.0
+    # How much the level still climbs after the 10% crossing: for a
+    # step the final level is already reached there (climb ~1), for
+    # a rise it keeps climbing.  Measured from the final level so a
+    # late walk-back departure cannot collapse it.
+    climb = math.exp(fin_log - base - 0.1 * delta) if delta > 0 else 1.0
+    is_rise = trans_frac >= 0.30 and climb >= 1.15
     if not is_rise:
-        fin_log = median(sm[int((m - 1) * 0.9):])
-        # Skip a flat pre-change bump: if the level at dep is still
-        # far below the final level and the series is flat after dep,
-        # the walk-back stopped on a cycle peak or an operating-level
-        # bump, not the change.  Move dep forward to where a genuine
-        # climb (>= 0.15 log over 5 days) starts.
-        if sm[dep] < base + 0.5 * (fin_log - base):
-            for i in range(dep, m):
-                if ac_t[i] - ac_t[dep] > 20.0:
-                    break
-                j = i
-                while j + 1 < m and ac_t[j + 1] - ac_t[i] <= 5.0:
-                    j += 1
-                if j > i and ac_t[j] - ac_t[i] >= 3.0 and \
-                        sm[j] - sm[i] >= 0.15 and sm[i] >= base + 0.05:
-                    dep = i
-                    break
-        onset = (ac_t[dep - 1] + ac_t[dep]) / 2.0 if dep > 0 else ac_t[dep]
-        # Step across an inactive period: if the change happens
-        # during a long gap (level low before it, at the new level
-        # after it), the onset is the gap midpoint -- the readings
-        # bracketing the true onset are the gap's ends.
-        gaps = [ac_t[k + 1] - ac_t[k] for k in range(m - 1)]
+        gaps = [at[k + 1] - at[k] for k in range(m - 1)]
         g_med = median(gaps) if gaps else 0.0
         gap_min = max(4.0, 3.0 * g_med)
         for i in range(dep, m - 1):
-            if ac_t[i] - ac_t[dep] > 20.0:
+            if at[i] - at[dep] > 20.0:
                 break
-            if ac_t[i + 1] - ac_t[i] < gap_min:
+            if at[i + 1] - at[i] < gap_min:
                 continue
             if sm[i] >= base + 0.5 * (fin_log - base):
                 continue
-            if sm[i + 1] < base + 0.5 * (fin_log - base):
+            nxt = sm[i + 1:min(m, i + 4)]
+            if not nxt or median(nxt) < base + 0.5 * (fin_log - base):
                 continue
-            onset = (ac_t[i] + ac_t[i + 1]) / 2.0
+            onset = (at[i] + at[i + 1]) / 2.0
             break
         return ("step_stable", onset, dep)
-    # Rise onset: the level crossing is late for a slow rise, so
-    # refine with the quadratic hinge when it precedes the walk-back
-    # by 5-12 days.  A gap over 12 days means a flat elevated
-    # plateau (a recurring operating level) sits between them, so
-    # the walk-back onset is the real departure.
-    qh = hinge_onset(ac_t, sm, onset)
-    if qh is not None:
-        gap = onset - qh
-        if 5.0 < gap <= 12.0:
-            onset = qh
+    # Rise onset: the walk-back is late for a slow rise (it finds
+    # where the level left the baseline, not where the ramp began).
+    # Use the chord through the low and 90% crossings, extrapolated
+    # back to the baseline: exact for a linear or two-stage ramp,
+    # within tolerance for an accelerating or decelerating one,
+    # and it does not depend on the walk-back at all — so a ramp
+    # hidden inside an inactive gap still extrapolates back
+    # across it.  Only when the 90% level was really crossed;
+    # otherwise keep the walk-back onset.  Clamped to the series
+    # start and never after the low crossing.
+    if t10 is not None and t90_found and t90 is not None and \
+            t90 > t10 and delta > 0 and f10 < 0.9:
+        onset = min(max(t10 - f10 * (t90 - t10) / (0.9 - f10),
+                        at[0]), t10)
     return ("sustained_rise", onset, dep)
 
 
-def hump_as_spike(ac_t, ac_y, dep, pre_med):
+def hump_as_spike(at, ay, dep, pre_med):
     """Safety net: a step-shaped split whose post group is really a
-    hump (elevated middle, recovered end) is a spike.  Returns
-    ``("spike_recovery", onset)`` or None."""
-    post_y = ac_y[dep:]
+    hump (elevated middle, recovered end) is a spike.  The hump
+    must start near the baseline -- a step's post region is already
+    at its new level -- unless the hump is very strong (>=2x)."""
+    post_y = ay[dep:]
     if len(post_y) < 10:
         return None
     win = 5
-    sm = []
-    for i in range(len(post_y) - win + 1):
-        sm.append(median(post_y[i:i + win]))
+    sm = [median(post_y[i:i + win])
+          for i in range(len(post_y) - win + 1)]
     if not sm:
         return None
-    if max(sm) < pre_med + math.log(1.5):
+    if max(sm) < pre_med + math.log(1.8):
         return None
     if median(post_y[-max(1, len(post_y) // 4):]) > \
             pre_med + math.log(1.35):
@@ -530,33 +476,40 @@ def hump_as_spike(ac_t, ac_y, dep, pre_med):
     imax = sm.index(max(sm))
     if imax > len(sm) - 2:
         return None
+    if median(post_y[:3]) > pre_med + math.log(1.2) and \
+            max(sm) < pre_med + math.log(2.0):
+        return None
     a = dep + imax
-    onset = (ac_t[a - 1] + ac_t[a]) / 2.0 if a > 0 else ac_t[a]
+    onset = (at[a - 1] + at[a]) / 2.0 if a > 0 else at[a]
     return ("spike_recovery", onset)
 
 
-def tail_only(ac_t, ac_y, act_t_all):
+def tail_only(at, ay, act_t_all):
     """Rule C: a clear departure only at the very end, with 2-5
     elevated readings and under 7 days from the departure midpoint
-    to the last active timestamp, is insufficient data.  A decaying
-    back (a restart transient) or a return to a sustained earlier
-    high regime does not trigger it."""
-    m = len(ac_y)
+    to the last active timestamp, is insufficient data.  The
+    departure must still be elevated at the very last reading: a
+    decay back to baseline is a restart transient, not rule C.
+    A return to a sustained earlier high regime does not trigger
+    it either."""
+    m = len(ay)
     if m < 10:
         return False
-    base = median(ac_y[:-5]) if m > 10 else median(ac_y)
+    base = median(ay[:-5]) if m > 10 else median(ay)
     thr = base + math.log(1.2)
+    if ay[m - 1] < base + math.log(1.15):
+        return False
     j = m - 1
-    if ac_y[j] <= thr and m >= 2 and ac_y[j - 1] > thr:
+    if ay[j] <= thr and m >= 2 and ay[j - 1] > thr:
         j -= 1
-    if ac_y[j] <= thr:
+    if ay[j] <= thr:
         return False
     cnt = 0
     dips = 0
     k = j
     first = j
     while k >= 0:
-        if ac_y[k] > thr:
+        if ay[k] > thr:
             cnt += 1
             first = k
             k -= 1
@@ -567,11 +520,11 @@ def tail_only(ac_t, ac_y, act_t_all):
             break
     if cnt < 2 or cnt > 5:
         return False
-    if median(ac_y[first:j + 1]) < base + math.log(1.3):
+    if median(ay[first:j + 1]) < base + math.log(1.3):
         return False
-    if ac_y[j] < base + math.log(1.15):
-        return False  # decaying back: a restart transient
-    t_first = ac_t[first]
+    if ay[j] < base + math.log(1.15):
+        return False
+    t_first = at[first]
     pre_times = [tt for tt in act_t_all if tt < t_first]
     if not pre_times:
         return False
@@ -579,13 +532,10 @@ def tail_only(ac_t, ac_y, act_t_all):
     t_last = act_t_all[-1]
     if t_last - (t_pre + t_first) / 2.0 >= 7.0:
         return False
-    # A return to an earlier high regime does not trigger C: only a
-    # SUSTAINED earlier regime counts (a brief transient bump is not
-    # a regime).
-    tail_med = median(ac_y[first:j + 1])
-    pre = ac_y[:first]
+    tail_med = median(ay[first:j + 1])
+    pre = ay[:first]
     for s in range(0, len(pre) - 9):
-        if ac_t[s + 9] - ac_t[s] < 10.0:
+        if at[s + 9] - at[s] < 10.0:
             continue
         if median(pre[s:s + 10]) >= tail_med + math.log(0.8):
             return False
@@ -612,32 +562,41 @@ def classify(t, v):
         return ("insufficient_data", None)
     ac_t = [p[0] for p in ac]
     ac_y = [p[1] for p in ac]
-    spike = find_spike(ac_t, ac_y)
+    split = best_split(ac_t, ac_y)
+    # A spike on an elevated post-shift level is swallowed by the
+    # shift's own episode, so look for it on a detrended series
+    # (post-split readings shifted down by the split's size) first;
+    # a rise or step cannot fake a spike there, because a spike
+    # must recover and neither does.
+    spike = None
+    if split is not None:
+        d0, st0, pm0, fr0 = split
+        if d0 >= STEP_MIN and fr0 >= STEP_FRAC:
+            dy = [y - d0 if tt >= st0 else y
+                  for tt, y in zip(ac_t, ac_y)]
+            spike = find_spike(ac_t, dy, t_min=st0)
+    if spike is None:
+        spike = find_spike(ac_t, ac_y)
     if spike is not None:
         return spike
-    split = best_split(ac_t, ac_y)
     if split is not None:
         d, split_time, pre_med, frac = split
-        last20 = median(ac_y[(4 * len(ac_y)) // 5:])
+        # The change must persist to the very end: the last few
+        # readings, not the last fifth (a slow rise is still low
+        # through most of its last fifth).
+        last5 = median(ac_y[-5:])
         if d >= STEP_MIN and frac >= STEP_FRAC and \
-                last20 - pre_med >= TAIL_END:
+                last5 - pre_med >= TAIL_END:
             label, onset, dep = label_split(ac_t, ac_y, split_time,
                                             pre_med)
             if label == "step_stable":
-                # A step must show its new level in the first half
-                # of the post-split span.  A split whose elevation
-                # is only at the tail is not a confirmed change
-                # (rule C may apply instead).  This is checked
-                # against the split, not the walk-back onset, so a
-                # slightly early onset estimate cannot void a
-                # genuine step.
                 post = [(ac_t[i], ac_y[i]) for i in range(len(ac_y))
                         if ac_t[i] >= split_time]
                 mid = split_time + 0.5 * (ac_t[-1] - split_time)
                 first_half = [yy for tt, yy in post if tt < mid]
                 if len(first_half) >= 3 and \
                         median(first_half) < pre_med + math.log(1.15):
-                    pass  # fall through to rule C / no_change
+                    pass
                 else:
                     hump = hump_as_spike(ac_t, ac_y, dep, pre_med)
                     if hump is not None:
